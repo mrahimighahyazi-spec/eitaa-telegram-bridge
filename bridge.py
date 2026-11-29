@@ -29,33 +29,64 @@ def save_state(last_id):
     with open(STATE_FILE, "w") as f:
         json.dump({"last_id": last_id}, f)
 
+def split_text(text, limit=1024):
+    """متن‌های طولانی را به تکه‌های مجاز برای تلگرام تقسیم می‌کند"""
+    if len(text) <= limit:
+        return [text]
+    parts = []
+    while text:
+        if len(text) <= limit:
+            parts.append(text)
+            break
+        split_idx = text.rfind('\n', 0, limit)
+        if split_idx == -1:
+            split_idx = text.rfind(' ', 0, limit)
+        if split_idx == -1:
+            split_idx = limit
+        parts.append(text[:split_idx])
+        text = text[split_idx:].lstrip()
+    return parts
+
 def send_to_telegram(text, image_url=None):
+    # اگر عکس وجود دارد
     if image_url:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-        payload = {"chat_id": TG_CHAT_ID, "caption": text[:1024], "parse_mode": "HTML"}
+        
+        # تقسیم متن برای ارسال به عنوان کپشن یا پیام جداگانه
+        text_parts = split_text(text)
+        caption = text_parts[0]
+        remaining_texts = text_parts[1:]
+
+        payload = {"chat_id": TG_CHAT_ID, "caption": caption[:1024], "parse_mode": "HTML"}
         try:
             img_data = requests.get(image_url, headers=HEADERS, timeout=30).content
             files = {"photo": ("image.jpg", img_data)}
             r = requests.post(url, data=payload, files=files, timeout=30)
             if r.status_code == 200:
                 print(f"Photo sent successfully.")
-                return
             else:
-                print(f"Failed to send photo: {r.text}")
+                print(f"Failed to send photo: {r.text}. Sending as text...")
+                remaining_texts.insert(0, caption) # اگر عکس ارسال نشد، متن آن هم دوباره فرستاده شود
         except Exception as e:
             print(f"Error sending photo: {e}")
-    
-    # اگر عکس نبود یا خطا داد، فقط متن بفرست
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False}
-    try:
-        r = requests.post(url, json=payload, timeout=30)
-        if r.status_code == 200:
-            print(f"Message sent successfully.")
-        else:
-            print(f"Failed to send message: {r.text}")
-    except Exception as e:
-        print(f"Error sending message: {e}")
+            remaining_texts.insert(0, caption)
+    else:
+        remaining_texts = split_text(text)
+
+    # ارسال بقیه متن (اگر وجود دارد)
+    for part in remaining_texts:
+        if not part.strip(): continue
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        payload = {"chat_id": TG_CHAT_ID, "text": part, "parse_mode": "HTML", "disable_web_page_preview": False}
+        try:
+            r = requests.post(url, json=payload, timeout=30)
+            if r.status_code == 200:
+                print(f"Message part sent successfully.")
+            else:
+                print(f"Failed to send message part: {r.text}")
+        except Exception as e:
+            print(f"Error sending message: {e}")
+        time.sleep(1)
 
 def process_channel():
     print(f"Fetching {CHANNEL_URL}...")
@@ -86,7 +117,6 @@ def process_channel():
         print("No valid post IDs found.")
         return
 
-    # اگر اولین بار است (State صفر است)
     if last_saved_id is None or last_saved_id == 0:
         max_id = max(p[0] for p in all_posts)
         save_state(max_id)
@@ -106,13 +136,14 @@ def process_channel():
         text_div = post.find("div", class_="etme_widget_message_text")
         text = text_div.get_text(separator="\n", strip=True) if text_div else ""
 
-        # بررسی فایل ضمیمه
+        # بررسی فایل ضمیمه (بهبود یافته)
         doc_div = post.find("div", class_="etme_widget_message_document_title")
         if doc_div:
             doc_name = doc_div.get_text(strip=True)
-            text += f"\n\n📎 <i>این پست در ایتا دارای فایل ضمیمه ({doc_name}) است که منتقل نشده.</i>"
+            # اضافه کردن یادداشت واضح‌تر
+            text += f"\n\n📎 <b>توجه:</b> این پست در ایتا دارای فایل ضمیمه (<code>{doc_name}</code>) است که به دلیل محدودیت‌های فنی منتقل نشده است."
 
-        # استخراج عکس (با اصلاح لینک نسبی)
+        # استخراج عکس
         image_url = None
         photo_div = post.find("a", class_="etme_widget_message_photo_wrap")
         if photo_div and photo_div.get("style"):
@@ -129,12 +160,12 @@ def process_channel():
             new_last_id = post_id
             continue
 
-        if not text:
-            text = "📷 [عکس]"
+        if not text and image_url:
+            text = "📷 [عکس بدون متن]"
         
         send_to_telegram(text, image_url)
         new_last_id = post_id
-        time.sleep(2) # تاخیر برای جلوگیری از مسدودی
+        time.sleep(3) # تاخیر برای جلوگیری از مسدودی
 
     if new_last_id > (last_saved_id or 0):
         save_state(new_last_id)
